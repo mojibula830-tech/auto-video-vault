@@ -8,6 +8,10 @@ from telethon import TelegramClient, events, Button
 from telethon.sessions import StringSession
 import yt_dlp
 
+# Python 3.14 event loop fix
+loop = asyncio.new_event_loop()
+asyncio.set_event_loop(loop)
+
 # Logging setup
 logging.basicConfig(
     level=logging.INFO,
@@ -23,9 +27,9 @@ STRING_SESSION = os.environ.get("STRING_SESSION", "").strip()
 TARGET_GROUP_ID = int(os.environ.get("TARGET_GROUP_ID", "0").strip())
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0").strip())
 
-# Clients
-bot = TelegramClient("bot_session", API_ID, API_HASH)
-userbot = TelegramClient(StringSession(STRING_SESSION), API_ID, API_HASH)
+# Clients (explicitly passing loop for Python 3.14)
+bot = TelegramClient("bot_session", API_ID, API_HASH, loop=loop)
+userbot = TelegramClient(StringSession(STRING_SESSION), API_ID, API_HASH, loop=loop)
 
 # State & Storage
 DOWNLOAD_DIR = "downloads"
@@ -44,10 +48,6 @@ state = {
     "waiting_for_interval": False,
     "waiting_for_url": False,
 }
-
-
-def clean_filename(name: str) -> str:
-    return re.sub(r'[\\/*?:"<>|]', "", name)[:80]
 
 
 def cleanup_downloads():
@@ -71,7 +71,7 @@ def search_and_download_sync(query_or_url: str, is_direct_url: bool = False):
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "max_filesize": 1900 * 1024 * 1024,  # Keep under Telegram 2GB Userbot limit
+        "max_filesize": 1900 * 1024 * 1024,
     }
 
     target = query_or_url if is_direct_url else f"ytsearch{state['max_results']}:{query_or_url}"
@@ -122,8 +122,8 @@ async def run_fetch_job(query_or_url: str, is_direct_url: bool = False, notify_c
         if notify_chat_id:
             await bot.send_message(notify_chat_id, f"🔍 Searching & downloading: `{query_or_url}`...")
 
-        loop = asyncio.get_running_loop()
-        items = await loop.run_in_executor(None, search_and_download_sync, query_or_url, is_direct_url)
+        curr_loop = asyncio.get_running_loop()
+        items = await curr_loop.run_in_executor(None, search_and_download_sync, query_or_url, is_direct_url)
 
         if not items:
             if notify_chat_id:
@@ -149,7 +149,6 @@ async def run_fetch_job(query_or_url: str, is_direct_url: bool = False, notify_c
                 if notify_chat_id:
                     await bot.send_message(notify_chat_id, f"❌ Upload error: `{e}`")
             finally:
-                # Immediately delete from cloud server after upload attempt
                 if os.path.exists(filepath):
                     os.remove(filepath)
 
@@ -306,9 +305,9 @@ async def main():
     logger.info("Userbot connected successfully!")
     await bot.start(bot_token=BOT_TOKEN)
     logger.info("Control Bot connected successfully!")
-    asyncio.create_task(auto_scheduler())
+    loop.create_task(auto_scheduler())
     await bot.run_until_disconnected()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    loop.run_until_complete(main())

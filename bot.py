@@ -27,7 +27,6 @@ API_ID = int(os.environ.get("API_ID", "0").strip())
 API_HASH = os.environ.get("API_HASH", "").strip()
 STRING_SESSION = os.environ.get("STRING_SESSION", "").strip()
 RAW_GROUP_ID = os.environ.get("TARGET_GROUP_ID", "0").strip()
-# Ensure supergroup ID starts with -100 if user missed the minus sign
 if RAW_GROUP_ID.startswith("100") and len(RAW_GROUP_ID) > 10:
     RAW_GROUP_ID = "-" + RAW_GROUP_ID
 TARGET_GROUP_ID = int(RAW_GROUP_ID)
@@ -98,6 +97,8 @@ async def crawl_website_links(start_url: str):
         "User-Agent": "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36"
     }
 
+    video_regex = re.compile(r'https?://[^\s"\'<>]+?\.(?:mp4|m3u8)(?:\?[^\s"\'<>]*)?', re.IGNORECASE)
+
     async with aiohttp.ClientSession(headers=headers) as session:
         pages_checked = 0
         while state["page_queue"] and pages_checked < 5 and len(found_video_urls) < 40:
@@ -119,7 +120,7 @@ async def crawl_website_links(start_url: str):
                 continue
 
             # Direct video file links (.mp4, .m3u8) in HTML
-            direct_matches = re.findall(r'https?://[^\s"'<>]+?\.(?:mp4|m3u8)(?:\?[^\s"'<>]*)?', html)
+            direct_matches = video_regex.findall(html)
             for m in direct_matches:
                 if m not in state["uploaded_urls"] and m not in found_video_urls:
                     found_video_urls.append(m)
@@ -133,7 +134,6 @@ async def crawl_website_links(start_url: str):
                 if full_url in state["uploaded_urls"]:
                     continue
 
-                # Likely video page patterns or internal pages
                 lower = full_url.lower()
                 if any(k in lower for k in ["/video", "/watch", "/v/", "/embed", "/play", "/view", ".mp4"]):
                     if full_url not in found_video_urls:
@@ -142,7 +142,7 @@ async def crawl_website_links(start_url: str):
                     if len(state["page_queue"]) < 100:
                         state["page_queue"].append(full_url)
 
-            # Always include the current page itself for yt-dlp generic extractor
+            # Include the current page itself for yt-dlp generic extractor
             if current_page not in state["uploaded_urls"] and current_page not in found_video_urls:
                 found_video_urls.insert(0, current_page)
 
@@ -206,8 +206,7 @@ async def process_video_list(urls: list, status_msg, max_to_upload: int):
     for idx, url in enumerate(urls, start=1):
         if state["stop_requested"]:
             state["current_status"] = "Stopped by Admin"
-            await safe_edit(status_msg, f"🛑 **Process Stopped!**
-Uploaded in this batch: `{uploaded}`")
+            await safe_edit(status_msg, f"🛑 **Process Stopped!**\nUploaded in this batch: `{uploaded}`")
             break
 
         reset_daily_counter_if_needed()
@@ -225,10 +224,8 @@ Uploaded in this batch: `{uploaded}`")
         state["current_status"] = f"Downloading ({uploaded + 1}/{max_to_upload})"
         await safe_edit(
             status_msg,
-            f"⏳ **Progress [{uploaded + 1}/{max_to_upload}]**
-"
-            f"📥 **Status:** Downloading video...
-"
+            f"⏳ **Progress [{uploaded + 1}/{max_to_upload}]**\n"
+            f"📥 **Status:** Downloading video...\n"
             f"🔗 `{url[:60]}...`",
             buttons=[[Button.inline("🛑 Stop Now", b"stop_now")]]
         )
@@ -237,7 +234,7 @@ Uploaded in this batch: `{uploaded}`")
             item = await curr_loop.run_in_executor(None, download_single_sync, url)
         except Exception as e:
             logger.error(f"Download error for {url}: {e}")
-            state["uploaded_urls"].add(url)  # Skip broken/unsupported link next time
+            state["uploaded_urls"].add(url)
             continue
 
         if not item:
@@ -249,16 +246,13 @@ Uploaded in this batch: `{uploaded}`")
             state["current_status"] = f"Uploading ({uploaded + 1}/{max_to_upload})"
             await safe_edit(
                 status_msg,
-                f"⬆️ **Progress [{uploaded + 1}/{max_to_upload}]**
-"
-                f"📤 **Status:** Uploading to Group...
-"
+                f"⬆️ **Progress [{uploaded + 1}/{max_to_upload}]**\n"
+                f"📤 **Status:** Uploading to Group...\n"
                 f"🎬 `{item['title'][:50]}`",
                 buttons=[[Button.inline("🛑 Stop Now", b"stop_now")]]
             )
 
-            caption = f"🎬 **{item['title']}**
-🔗 [Source]({item['url']})"
+            caption = f"🎬 **{item['title']}**\n🔗 [Source]({item['url']})"
             await userbot.send_file(
                 TARGET_GROUP_ID,
                 filepath,
@@ -274,25 +268,21 @@ Uploaded in this batch: `{uploaded}`")
             state["last_run"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         except Exception as e:
             logger.error(f"Upload failed: {e}")
-            await bot.send_message(ADMIN_ID, f"❌ Group Upload Error: `{e}`
-Check karein ki `TARGET_GROUP_ID` (`{TARGET_GROUP_ID}`) sahi hai aur aap group mein hain.")
+            await bot.send_message(ADMIN_ID, f"❌ Group Upload Error: `{e}`\nCheck karein ki `TARGET_GROUP_ID` (`{TARGET_GROUP_ID}`) sahi hai aur aap group mein hain.")
             break
         finally:
             if os.path.exists(filepath):
                 os.remove(filepath)
             cleanup_downloads()
 
-        # Pacing delay to match hourly_target smoothly without Telegram flood limits
         if uploaded < max_to_upload and not state["stop_requested"]:
             delay = max(5, int(3600 / max(1, state["hourly_target"])) - 15)
             delay = min(delay, 120)
             state["current_status"] = f"Waiting {delay}s before next video"
             await safe_edit(
                 status_msg,
-                f"✅ **Uploaded [{uploaded}/{max_to_upload}]!**
-"
-                f"⏱️ Agla video `{delay}s` mein download hoga...
-"
+                f"✅ **Uploaded [{uploaded}/{max_to_upload}]!**\n"
+                f"⏱️ Agla video `{delay}s` mein download hoga...\n"
                 f"📊 Today: `{state['uploaded_today']}/{state['daily_limit']}`",
                 buttons=[[Button.inline("🛑 Stop Now", b"stop_now")]]
             )
@@ -318,15 +308,13 @@ async def run_batch_job(mode: str, custom_target: str = None, notify: bool = Tru
         if notify:
             status_msg = await bot.send_message(
                 ADMIN_ID,
-                "🚀 **Task Shuru Ho Gaya!**
-🔍 Videos search/scan kiye ja rahe hain...",
+                "🚀 **Task Shuru Ho Gaya!**\n🔍 Videos search/scan kiye ja rahe hain...",
                 buttons=[[Button.inline("🛑 Stop Now", b"stop_now")]]
             )
 
         curr_loop = asyncio.get_running_loop()
 
         if mode == "single_link" and custom_target:
-            # First try yt-dlp playlist/channel extraction; if single video, downloads that; if site, crawls!
             entries = await curr_loop.run_in_executor(None, extract_entries_sync, custom_target)
             urls = []
             for e in entries:
@@ -409,29 +397,17 @@ def get_status_text():
     storage_files = len(os.listdir(DOWNLOAD_DIR))
     site_display = state["site_url"] if state["site_url"] else "Not Set"
     return (
-        "🤖 **Auto Video Vault Pro — Control Panel**
-
-"
-        f"• **Current Activity:** `{state['current_status']}`
-"
-        f"• **Active Mode:** `{state['mode'].upper()}`
-"
-        f"• **Auto-Mode:** `{'ON (Continuous)' if state['auto_fetch'] else 'OFF'}`
-"
-        f"• **Topic:** `{state['topic']}`
-"
-        f"• **Website URL:** `{site_display}`
-"
-        f"• **Speed Target:** `{state['hourly_target']} videos / hour`
-"
-        f"• **24h Quota:** `{state['uploaded_today']} / {state['daily_limit']} videos`
-"
-        f"• **Total Uploaded:** `{state['total_uploaded']} videos`
-"
-        f"• **Last Upload:** `{state['last_run']}`
-"
-        f"• **Server Temp Files:** `{storage_files}`
-"
+        "🤖 **Auto Video Vault Pro — Control Panel**\n\n"
+        f"• **Current Activity:** `{state['current_status']}`\n"
+        f"• **Active Mode:** `{state['mode'].upper()}`\n"
+        f"• **Auto-Mode:** `{'ON (Continuous)' if state['auto_fetch'] else 'OFF'}`\n"
+        f"• **Topic:** `{state['topic']}`\n"
+        f"• **Website URL:** `{site_display}`\n"
+        f"• **Speed Target:** `{state['hourly_target']} videos / hour`\n"
+        f"• **24h Quota:** `{state['uploaded_today']} / {state['daily_limit']} videos`\n"
+        f"• **Total Uploaded:** `{state['total_uploaded']} videos`\n"
+        f"• **Last Upload:** `{state['last_run']}`\n"
+        f"• **Server Temp Files:** `{storage_files}`\n"
         f"• **Target Group ID:** `{TARGET_GROUP_ID}`"
     )
 
@@ -586,8 +562,7 @@ async def text_input_handler(event):
     if mode == "topic":
         state["topic"] = text
         state["mode"] = "topic"
-        await event.respond(f"✅ Topic set ho gaya: `{text}`
-Ab **Start / Fetch Now** ya **Auto-Mode ON** dabayein!", buttons=get_admin_buttons())
+        await event.respond(f"✅ Topic set ho gaya: `{text}`\nAb **Start / Fetch Now** ya **Auto-Mode ON** dabayein!", buttons=get_admin_buttons())
 
     elif mode == "site":
         if not text.startswith("http"):
@@ -599,9 +574,7 @@ Ab **Start / Fetch Now** ya **Auto-Mode ON** dabayein!", buttons=get_admin_butto
         state["auto_fetch"] = True
         state["stop_requested"] = False
         await event.respond(
-            f"🌐 **Website Set & Auto-Mode ON!**
-URL: `{text}`
-Bot ab is website se videos continuously fetch karke group mein dalega jab tak aap **Stop Now** nahi dabate!",
+            f"🌐 **Website Set & Auto-Mode ON!**\nURL: `{text}`\nBot ab is website se videos continuously fetch karke group mein dalega jab tak aap **Stop Now** nahi dabate!",
             buttons=get_admin_buttons()
         )
         loop.create_task(run_batch_job("site", custom_target=text, notify=True))

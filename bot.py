@@ -1,354 +1,292 @@
 import os
-import shutil
+import re
 import asyncio
 import logging
+from datetime import datetime
 from aiohttp import web
 from telethon import TelegramClient, events, Button
 from telethon.sessions import StringSession
-from duckduckgo_search import DDGS
 import yt_dlp
 
+# Logging setup
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    format="%(asctime)s - %(levelname)s - %(message)s"
 )
 logger = logging.getLogger(__name__)
 
 # Environment Variables
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-API_ID = int(os.environ.get("API_ID", 0))
+API_ID = int(os.environ.get("API_ID", "0").strip())
 API_HASH = os.environ.get("API_HASH", "").strip()
 STRING_SESSION = os.environ.get("STRING_SESSION", "").strip()
-TARGET_GROUP_ID = int(os.environ.get("TARGET_GROUP_ID", 0))
-ADMIN_ID = int(os.environ.get("ADMIN_ID", 0))
+TARGET_GROUP_ID = int(os.environ.get("TARGET_GROUP_ID", "0").strip())
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "0").strip())
 
-# Dynamic Bot Settings (Controlled via Admin Panel)
-CONFIG = {
-    "topic": os.environ.get("DEFAULT_TOPIC", "trending tech shorts"),
-    "auto_mode": True,
-    "max_size_mb": 500,       # Max file size limit (up to 2000 MB)
-    "batch_count": 3,         # Videos fetched per cycle
-    "delay_sec": 180,         # Delay between uploads in auto mode (seconds)
-    "cycle_wait_sec": 1800,   # Wait between auto-search cycles (seconds)
-    "uploaded_count": 0,
-}
+# Clients
+bot = TelegramClient("bot_session", API_ID, API_HASH)
+userbot = TelegramClient(StringSession(STRING_SESSION), API_ID, API_HASH)
 
-UPLOADED_URLS = set()
-WAITING_FOR_INPUT = {}
-DOWNLOAD_DIR = "/tmp/videos"
+# State & Storage
+DOWNLOAD_DIR = "downloads"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
-# Telegram Clients
-bot = TelegramClient("bot_session", API_ID, API_HASH)
-uploader = TelegramClient(StringSession(STRING_SESSION), API_ID, API_HASH)
+state = {
+    "topic": "trending viral short video",
+    "auto_fetch": False,
+    "interval_minutes": 60,
+    "max_results": 3,
+    "uploaded_urls": set(),
+    "total_uploaded": 0,
+    "last_run": "Never",
+    "is_fetching": False,
+    "waiting_for_topic": False,
+    "waiting_for_interval": False,
+    "waiting_for_url": False,
+}
 
 
-def get_storage_status():
-    """Check Render server temporary storage usage."""
-    if not os.path.exists(DOWNLOAD_DIR):
-        return 0, 0.0
-    files_list = os.listdir(DOWNLOAD_DIR)
-    total_bytes = sum(
-        os.path.getsize(os.path.join(DOWNLOAD_DIR, f))
-        for f in files_list
-        if os.path.isfile(os.path.join(DOWNLOAD_DIR, f))
-    )
-    return len(files_list), round(total_bytes / (1024 * 1024), 2)
+def clean_filename(name: str) -> str:
+    return re.sub(r'[\\/*?:"<>|]', "", name)[:80]
 
 
-def admin_panel_text():
-    file_cnt, used_mb = get_storage_status()
-    status_icon = "🟢 CHALU (24/7)" if CONFIG["auto_mode"] else "🔴 BAND"
-    return (
-        "🎛 **AUTO VIDEO VAULT — ADMIN PANEL**\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🔍 **Current Topic:** `{CONFIG['topic']}`\n"
-        f"⚙️ **Auto-Upload Mode:** {status_icon}\n"
-        f"📦 **Max Video Size:** `{CONFIG['max_size_mb']} MB`\n"
-        f"🎬 **Videos Per Cycle:** `{CONFIG['batch_count']} videos`\n"
-        f"⏱ **Gap Between Videos:** `{CONFIG['delay_sec']} sec`\n"
-        f"✅ **Total Uploaded (Session):** `{CONFIG['uploaded_count']}`\n"
-        f"🧹 **Render Temp Storage:** `{used_mb} MB` ({file_cnt} files)\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        "Niche diye gaye buttons se sab kuch control karein:"
-    )
+def cleanup_downloads():
+    """Ensure local cloud storage stays clean for Render 512MB RAM/disk limits."""
+    for fname in os.listdir(DOWNLOAD_DIR):
+        fpath = os.path.join(DOWNLOAD_DIR, fname)
+        try:
+            if os.path.isfile(fpath):
+                os.remove(fpath)
+        except Exception as e:
+            logger.error(f"Cleanup error for {fpath}: {e}")
 
 
-def admin_panel_buttons():
-    auto_btn_text = "⏸️ Auto-Mode Band Karein" if CONFIG["auto_mode"] else "▶️ Auto-Mode Chalu Karein"
-    return [
-        [Button.inline("🔍 Topic Badlein", b"set_topic"), Button.inline("🚀 Abhi Fetch Karein", b"fetch_now")],
-        [Button.inline(auto_btn_text, b"toggle_auto")],
-        [Button.inline("📦 Max Size (MB)", b"set_size"), Button.inline("🎬 Batch Count", b"set_batch")],
-        [Button.inline("⏱ Video Gap (Sec)", b"set_delay"), Button.inline("🧹 Storage Clean Karein", b"clean_disk")],
-        [Button.inline("🔄 Refresh Panel", b"refresh_panel"), Button.inline("📋 Sabhi Commands", b"show_help")]
-    ]
-
-
-def search_videos_on_web(query, max_results=6):
-    video_links = []
-    try:
-        with DDGS() as ddgs:
-            results = ddgs.videos(keywords=query, max_results=max_results * 3)
-            for r in results:
-                url = r.get("content")
-                if url and url not in UPLOADED_URLS:
-                    video_links.append(url)
-                if len(video_links) >= max_results:
-                    break
-    except Exception as e:
-        logger.error(f"Search error: {e}")
-    return video_links
-
-
-def download_best_quality(url):
-    max_bytes = CONFIG["max_size_mb"] * 1024 * 1024
+def search_and_download_sync(query_or_url: str, is_direct_url: bool = False):
+    """Search web/YouTube or download direct URL using yt-dlp."""
+    cleanup_downloads()
     ydl_opts = {
-        "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-        "outtmpl": f"{DOWNLOAD_DIR}/%(id)s.%(ext)s",
-        "max_filesize": max_bytes,
+        "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best",
+        "outtmpl": os.path.join(DOWNLOAD_DIR, "%(id)s.%(ext)s"),
+        "merge_output_format": "mp4",
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "merge_output_format": "mp4",
+        "max_filesize": 1900 * 1024 * 1024,  # Keep under Telegram 2GB Userbot limit
     }
+
+    target = query_or_url if is_direct_url else f"ytsearch{state['max_results']}:{query_or_url}"
+    downloaded_items = []
+
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        filename = ydl.prepare_filename(info)
-        if not os.path.exists(filename):
-            base, _ = os.path.splitext(filename)
-            filename = base + ".mp4"
-        title = info.get("title", "Video")
-        return filename, title
+        info = ydl.extract_info(target, download=False)
+        entries = info.get("entries", [info]) if "entries" in info else [info]
 
+        for entry in entries:
+            if not entry:
+                continue
+            webpage_url = entry.get("webpage_url") or entry.get("url")
+            if not is_direct_url and webpage_url in state["uploaded_urls"]:
+                logger.info(f"Skipping duplicate: {webpage_url}")
+                continue
 
-async def process_and_upload(url):
-    file_path = None
-    try:
-        loop = asyncio.get_event_loop()
-        file_path, title = await loop.run_in_executor(None, download_best_quality, url)
-
-        if file_path and os.path.exists(file_path):
-            await uploader.send_file(
-                TARGET_GROUP_ID,
-                file_path,
-                caption=f"🎬 **{title}**\n🔍 Topic: `{CONFIG['topic']}`",
-                supports_streaming=True,
-                force_document=False
-            )
-            UPLOADED_URLS.add(url)
-            CONFIG["uploaded_count"] += 1
-            logger.info(f"Uploaded successfully: {title}")
-            return True
-    except Exception as e:
-        logger.error(f"Error processing {url}: {e}")
-        return False
-    finally:
-        # Automatic instant delete from Render disk
-        if file_path and os.path.exists(file_path):
             try:
-                os.remove(file_path)
-                logger.info(f"Deleted from Render storage: {file_path}")
-            except Exception as cleanup_err:
-                logger.error(f"Cleanup error: {cleanup_err}")
+                res = ydl.extract_info(webpage_url, download=True)
+                filepath = ydl.prepare_filename(res)
+                base, _ = os.path.splitext(filepath)
+                mp4_path = base + ".mp4"
+                final_path = mp4_path if os.path.exists(mp4_path) else filepath
+
+                if os.path.exists(final_path):
+                    downloaded_items.append({
+                        "path": final_path,
+                        "title": res.get("title", "Video"),
+                        "url": webpage_url,
+                        "duration": res.get("duration", 0),
+                    })
+                    if is_direct_url:
+                        break
+            except Exception as e:
+                logger.error(f"Download failed for {webpage_url}: {e}")
+
+    return downloaded_items
 
 
-# --- Commands & Admin Panel Handlers ---
-
-@bot.on(events.NewMessage(from_users=ADMIN_ID, pattern=r"^(/start|/admin|/panel)$"))
-async def open_admin_panel(event):
-    WAITING_FOR_INPUT.pop(ADMIN_ID, None)
-    await event.reply(admin_panel_text(), buttons=admin_panel_buttons())
-
-
-@bot.on(events.NewMessage(from_users=ADMIN_ID, pattern=r"^/help$"))
-async def help_command(event):
-    await event.reply(
-        "📋 **AVAILABLE COMMANDS LIST**\n\n"
-        "• `/admin` ya `/panel` — Full Button Admin Panel kholne ke liye\n"
-        "• `/topic <naam>` — Direct topic set karne ke liye (e.g. `/topic funny cats`)\n"
-        "• `/fetch` — Turant videos dhoondh kar Private Group mein dalne ke liye\n"
-        "• `/auto_on` — 24/7 Automatic download/upload chalu karne ke liye\n"
-        "• `/auto_off` — Automatic mode band karne ke liye\n"
-        "• `/status` — Render storage aur upload stats check karne ke liye\n"
-        "• `/clean` — Render server ki temporary storage khali karne ke liye"
-    )
-
-
-@bot.on(events.NewMessage(from_users=ADMIN_ID, pattern=r"^/topic (.+)"))
-async def cmd_topic(event):
-    CONFIG["topic"] = event.pattern_match.group(1).strip()
-    await event.reply(f"✅ Topic update ho gaya: **{CONFIG['topic']}**", buttons=admin_panel_buttons())
-
-
-@bot.on(events.NewMessage(from_users=ADMIN_ID, pattern=r"^/auto_on$"))
-async def cmd_auto_on(event):
-    CONFIG["auto_mode"] = True
-    await event.reply("▶️ **Auto-Mode CHALU** kar diya gaya hai.", buttons=admin_panel_buttons())
-
-
-@bot.on(events.NewMessage(from_users=ADMIN_ID, pattern=r"^/auto_off$"))
-async def cmd_auto_off(event):
-    CONFIG["auto_mode"] = False
-    await event.reply("⏸️ **Auto-Mode BAND** kar diya gaya hai.", buttons=admin_panel_buttons())
-
-
-@bot.on(events.NewMessage(from_users=ADMIN_ID, pattern=r"^/status$"))
-async def cmd_status(event):
-    await event.reply(admin_panel_text(), buttons=admin_panel_buttons())
-
-
-@bot.on(events.NewMessage(from_users=ADMIN_ID, pattern=r"^/clean$"))
-async def cmd_clean(event):
-    shutil.rmtree(DOWNLOAD_DIR, ignore_errors=True)
-    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-    await event.reply("🧹 Render server ki temporary storage poori tarah saaf (0 MB) kar di gayi hai!", buttons=admin_panel_buttons())
-
-
-@bot.on(events.NewMessage(from_users=ADMIN_ID, pattern=r"^/fetch$"))
-async def cmd_fetch(event):
-    msg = await event.reply(f"🔍 Internet par **{CONFIG['topic']}** search kar raha hoon...")
-    links = search_videos_on_web(CONFIG["topic"], max_results=CONFIG["batch_count"])
-    if not links:
-        await msg.edit("❌ Koi naya video link nahi mila. Topic badal kar dekhein.", buttons=admin_panel_buttons())
+async def run_fetch_job(query_or_url: str, is_direct_url: bool = False, notify_chat_id: int = None):
+    if state["is_fetching"]:
+        if notify_chat_id:
+            await bot.send_message(notify_chat_id, "⏳ Ek fetch process pehle se chal raha hai. Kripya thoda intezar karein.")
         return
-    count = 0
-    for link in links:
-        if await process_and_upload(link):
-            count += 1
-        await asyncio.sleep(3)
-    await msg.edit(
-        f"✅ **{count} videos** original quality mein Private Group mein upload ho gaye aur Render storage clean hai!",
-        buttons=admin_panel_buttons()
+
+    state["is_fetching"] = True
+    try:
+        if notify_chat_id:
+            await bot.send_message(notify_chat_id, f"🔍 Searching & downloading: `{query_or_url}`...")
+
+        loop = asyncio.get_running_loop()
+        items = await loop.run_in_executor(None, search_and_download_sync, query_or_url, is_direct_url)
+
+        if not items:
+            if notify_chat_id:
+                await bot.send_message(notify_chat_id, "⚠️ Koi naya video nahi mila (ya sab pehle upload ho chuke hain).")
+            return
+
+        uploaded_count = 0
+        for item in items:
+            filepath = item["path"]
+            try:
+                caption = f"🎬 **{item['title']}**\n🔗 [Source]({item['url']})"
+                await userbot.send_file(
+                    TARGET_GROUP_ID,
+                    filepath,
+                    caption=caption,
+                    supports_streaming=True,
+                )
+                state["uploaded_urls"].add(item["url"])
+                state["total_uploaded"] += 1
+                uploaded_count += 1
+            except Exception as e:
+                logger.error(f"Telegram upload error: {e}")
+                if notify_chat_id:
+                    await bot.send_message(notify_chat_id, f"❌ Upload error: `{e}`")
+            finally:
+                # Immediately delete from cloud server after upload attempt
+                if os.path.exists(filepath):
+                    os.remove(filepath)
+
+        state["last_run"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if notify_chat_id:
+            await bot.send_message(
+                notify_chat_id,
+                f"✅ **{uploaded_count} video(s)** Private Group mein upload ho gaye aur server storage clean kar diya gaya!"
+            )
+    finally:
+        cleanup_downloads()
+        state["is_fetching"] = False
+
+
+async def auto_scheduler():
+    while True:
+        await asyncio.sleep(30)
+        if state["auto_fetch"] and not state["is_fetching"]:
+            await run_fetch_job(state["topic"], is_direct_url=False, notify_chat_id=ADMIN_ID)
+            await asyncio.sleep(state["interval_minutes"] * 60)
+
+
+def get_admin_buttons():
+    auto_label = "🟢 Auto-Fetch: ON" if state["auto_fetch"] else "🔴 Auto-Fetch: OFF"
+    return [
+        [Button.inline("📊 Bot Status", b"status"), Button.inline("🚀 Fetch Now", b"fetch_now")],
+        [Button.inline("✏️ Set Topic", b"set_topic"), Button.inline("🔗 Download Link", b"dl_link")],
+        [Button.inline(auto_label, b"toggle_auto"), Button.inline("⏱️ Set Interval", b"set_interval")],
+        [Button.inline("🧹 Clean Storage", b"clean_storage")],
+    ]
+
+
+def get_status_text():
+    storage_files = len(os.listdir(DOWNLOAD_DIR))
+    return (
+        "🤖 **Auto Video Vault — Admin Panel**\n\n"
+        f"• **Current Topic:** `{state['topic']}`\n"
+        f"• **Auto-Fetch:** `{'ON' if state['auto_fetch'] else 'OFF'}`\n"
+        f"• **Interval:** `{state['interval_minutes']} mins`\n"
+        f"• **Total Uploaded:** `{state['total_uploaded']} videos`\n"
+        f"• **Last Run:** `{state['last_run']}`\n"
+        f"• **Temp Files on Server:** `{storage_files}`\n"
+        f"• **Target Group ID:** `{TARGET_GROUP_ID}`"
     )
 
 
-# --- Inline Button Callbacks ---
+@bot.on(events.NewMessage(pattern="^/start$", from_users=ADMIN_ID))
+async def start_handler(event):
+    await event.respond(
+        "👋 **Welcome to Auto Video Vault!**\n\nControl panel kholne ke liye /admin bhejein.",
+        buttons=get_admin_buttons()
+    )
 
-@bot.on(events.CallbackQuery(from_users=ADMIN_ID))
+
+@bot.on(events.NewMessage(pattern="^/admin$", from_users=ADMIN_ID))
+async def admin_handler(event):
+    state["waiting_for_topic"] = False
+    state["waiting_for_interval"] = False
+    state["waiting_for_url"] = False
+    await event.respond(get_status_text(), buttons=get_admin_buttons())
+
+
+@bot.on(events.CallbackQuery)
 async def callback_handler(event):
+    if event.sender_id != ADMIN_ID:
+        await event.answer("⛔ Unauthorized!", alert=True)
+        return
+
     data = event.data.decode("utf-8")
 
-    if data == "refresh_panel":
-        await event.edit(admin_panel_text(), buttons=admin_panel_buttons())
-
-    elif data == "toggle_auto":
-        CONFIG["auto_mode"] = not CONFIG["auto_mode"]
-        await event.edit(admin_panel_text(), buttons=admin_panel_buttons())
-
-    elif data == "set_topic":
-        WAITING_FOR_INPUT[ADMIN_ID] = "topic"
-        await event.edit(
-            "✍️ **Naya Topic Likhein:**\n\nAbhi chat mein woh topic type karke bhejein jiski videos aap chahte hain (jaise: `motivational reels`, `hindi comedy`, `tech gadgets`):",
-            buttons=[[Button.inline("❌ Cancel", b"cancel_input")]]
-        )
-
-    elif data == "set_size":
-        WAITING_FOR_INPUT[ADMIN_ID] = "max_size"
-        await event.edit(
-            "📦 **Max Video Size (MB mein) Likhein:**\n\nEk number bhejein (jaise `200`, `500`, ya `1500` — max 2000 MB):",
-            buttons=[[Button.inline("❌ Cancel", b"cancel_input")]]
-        )
-
-    elif data == "set_batch":
-        WAITING_FOR_INPUT[ADMIN_ID] = "batch_count"
-        await event.edit(
-            "🎬 **Ek Baar Mein Kitne Videos Fetch Hon?**\n\n1 se 15 ke beech koi number likh kar bhejein (jaise `3` ya `5`):",
-            buttons=[[Button.inline("❌ Cancel", b"cancel_input")]]
-        )
-
-    elif data == "set_delay":
-        WAITING_FOR_INPUT[ADMIN_ID] = "delay_sec"
-        await event.edit(
-            "⏱ **Har Video Upload Ke Beech Gap (Seconds Mein):**\n\n30 se 3600 ke beech number bhejein (jaise `120` ya `180`):",
-            buttons=[[Button.inline("❌ Cancel", b"cancel_input")]]
-        )
-
-    elif data == "clean_disk":
-        shutil.rmtree(DOWNLOAD_DIR, ignore_errors=True)
-        os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-        await event.answer("🧹 Render Storage Clean Ho Gayi!", alert=True)
-        await event.edit(admin_panel_text(), buttons=admin_panel_buttons())
-
-    elif data == "show_help":
-        await event.edit(
-            "📋 **SABHI COMMANDS KI LIST:**\n\n"
-            "• `/admin` — Admin Panel kholein\n"
-            "• `/topic <naam>` — Topic set karein\n"
-            "• `/fetch` — Turant videos upload karein\n"
-            "• `/auto_on` / `/auto_off` — Auto mode control karein\n"
-            "• `/status` — Live status & storage dekhein\n"
-            "• `/clean` — Server disk saaf karein",
-            buttons=[[Button.inline("🔙 Admin Panel Par Wapas Jayein", b"refresh_panel")]]
-        )
+    if data == "status":
+        await event.edit(get_status_text(), buttons=get_admin_buttons())
+        await event.answer("Status refreshed!")
 
     elif data == "fetch_now":
-        await event.edit(f"🚀 **{CONFIG['topic']}** ke {CONFIG['batch_count']} videos fetch aur upload ho rahe hain... Kripya intezar karein.")
-        links = search_videos_on_web(CONFIG["topic"], max_results=CONFIG["batch_count"])
-        count = 0
-        for link in links:
-            if await process_and_upload(link):
-                count += 1
-            await asyncio.sleep(3)
-        await event.edit(
-            f"✅ **{count} naye videos** Private Group mein upload ho gaye!\n\n" + admin_panel_text(),
-            buttons=admin_panel_buttons()
-        )
+        await event.answer("Fetching started...")
+        asyncio.create_task(run_fetch_job(state["topic"], is_direct_url=False, notify_chat_id=ADMIN_ID))
 
-    elif data == "cancel_input":
-        WAITING_FOR_INPUT.pop(ADMIN_ID, None)
-        await event.edit(admin_panel_text(), buttons=admin_panel_buttons())
+    elif data == "set_topic":
+        state["waiting_for_topic"] = True
+        state["waiting_for_interval"] = False
+        state["waiting_for_url"] = False
+        await event.respond("✏️ Naya search topic/keyword likh kar bhejein (jaise: `funny cat videos 4k`):")
+        await event.answer()
 
+    elif data == "dl_link":
+        state["waiting_for_url"] = True
+        state["waiting_for_topic"] = False
+        state["waiting_for_interval"] = False
+        await event.respond("🔗 Direct video link paste karke bhejein (YouTube, Instagram, Twitter, etc.):")
+        await event.answer()
 
-# --- Handle Text Inputs from Admin Panel ---
+    elif data == "toggle_auto":
+        state["auto_fetch"] = not state["auto_fetch"]
+        await event.edit(get_status_text(), buttons=get_admin_buttons())
+        await event.answer(f"Auto-Fetch {'ON' if state['auto_fetch'] else 'OFF'} kar diya gaya!")
+
+    elif data == "set_interval":
+        state["waiting_for_interval"] = True
+        state["waiting_for_topic"] = False
+        state["waiting_for_url"] = False
+        await event.respond("⏱️ Auto-fetch interval minutes mein likhein (jaise `30` ya `60`):")
+        await event.answer()
+
+    elif data == "clean_storage":
+        cleanup_downloads()
+        await event.edit(get_status_text(), buttons=get_admin_buttons())
+        await event.answer("🧹 Server storage clean kar diya gaya!", alert=True)
+
 
 @bot.on(events.NewMessage(from_users=ADMIN_ID))
 async def text_input_handler(event):
-    if not event.text or event.text.startswith("/") or ADMIN_ID not in WAITING_FOR_INPUT:
+    text = event.raw_text.strip()
+    if text.startswith("/"):
         return
 
-    action = WAITING_FOR_INPUT.pop(ADMIN_ID)
-    val = event.text.strip()
+    if state["waiting_for_topic"]:
+        state["topic"] = text
+        state["waiting_for_topic"] = False
+        await event.respond(f"✅ Topic update ho gaya: `{text}`", buttons=get_admin_buttons())
 
-    if action == "topic":
-        CONFIG["topic"] = val
-        await event.reply(f"✅ Naya topic set ho gaya: **{val}**", buttons=admin_panel_buttons())
+    elif state["waiting_for_interval"]:
+        if text.isdigit() and int(text) >= 5:
+            state["interval_minutes"] = int(text)
+            state["waiting_for_interval"] = False
+            await event.respond(f"✅ Interval `{text} minutes` set ho gaya!", buttons=get_admin_buttons())
+        else:
+            await event.respond("⚠️ Kripya kam se kam `5` ya usse bada number dalein.")
 
-    elif action == "max_size" and val.isdigit():
-        size = max(10, min(2000, int(val)))
-        CONFIG["max_size_mb"] = size
-        await event.reply(f"✅ Max size limit `{size} MB` set ho gayi hai.", buttons=admin_panel_buttons())
-
-    elif action == "batch_count" and val.isdigit():
-        cnt = max(1, min(15, int(val)))
-        CONFIG["batch_count"] = cnt
-        await event.reply(f"✅ Batch count `{cnt} videos` set ho gaya hai.", buttons=admin_panel_buttons())
-
-    elif action == "delay_sec" and val.isdigit():
-        sec = max(30, min(3600, int(val)))
-        CONFIG["delay_sec"] = sec
-        await event.reply(f"✅ Video upload gap `{sec} seconds` set ho gaya hai.", buttons=admin_panel_buttons())
+    elif state["waiting_for_url"]:
+        state["waiting_for_url"] = False
+        asyncio.create_task(run_fetch_job(text, is_direct_url=True, notify_chat_id=ADMIN_ID))
 
 
-# --- 24/7 Background Auto Worker ---
-
-async def auto_background_worker():
-    await asyncio.sleep(15)
-    while True:
-        if CONFIG["auto_mode"] and CONFIG["topic"]:
-            links = search_videos_on_web(CONFIG["topic"], max_results=CONFIG["batch_count"])
-            for link in links:
-                if not CONFIG["auto_mode"]:
-                    break
-                await process_and_upload(link)
-                await asyncio.sleep(CONFIG["delay_sec"])
-        await asyncio.sleep(CONFIG["cycle_wait_sec"])
-
-
-# --- Render Web Server ---
-
+# Dummy Web Server for Render Free Tier Health Check
 async def health_check(request):
-    return web.Response(text="Auto Video Vault Admin Bot is Running 24/7!")
+    return web.Response(text="Auto Video Vault Bot is Running!")
 
 
 async def start_web_server():
@@ -359,15 +297,17 @@ async def start_web_server():
     port = int(os.environ.get("PORT", 10000))
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
+    logger.info(f"Web server started on port {port}")
 
 
 async def main():
     await start_web_server()
+    await userbot.start()
+    logger.info("Userbot connected successfully!")
     await bot.start(bot_token=BOT_TOKEN)
-    await uploader.start()
-    logger.info("Admin Panel Bot & 2GB Uploader Started!")
-    asyncio.create_task(auto_background_worker())
-    await asyncio.gather(bot.run_until_disconnected(), uploader.run_until_disconnected())
+    logger.info("Control Bot connected successfully!")
+    asyncio.create_task(auto_scheduler())
+    await bot.run_until_disconnected()
 
 
 if __name__ == "__main__":

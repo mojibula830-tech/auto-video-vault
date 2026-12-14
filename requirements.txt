@@ -1,0 +1,5 @@
+telethon
+cryptg
+yt-dlp
+duckduckgo-search
+aiohttp
